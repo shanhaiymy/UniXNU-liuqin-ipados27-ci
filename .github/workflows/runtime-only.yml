@@ -176,6 +176,20 @@ jobs:
           ls -lh gpuaddon-new.bin trustcache-new.bin
           cat UniXNU/build/adreno-metal-plugin27/trust.json
 
+      - name: Upload compact plugin delta
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-plugin-delta
+          path: |
+            UniXNU/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle/NativeAdrenoMetal
+            UniXNU/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle/Info.plist
+            UniXNU/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle/_CodeSignature/CodeResources
+            UniXNU/build/adreno-metal-plugin27/NativeAdrenoMetal.bundle/gpu-build.json
+            UniXNU/build/adreno-metal-plugin27/trust.json
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 7
+
       - name: Upload runtime-only result
         uses: actions/upload-artifact@v4
         with:

@@ -1,0 +1,256 @@
+diff --git a/GpuScanoutClient.h b/GpuScanoutClient.h
+index abfd69b..592f834 100644
+--- a/GpuScanoutClient.h
++++ b/GpuScanoutClient.h
+@@ -35,6 +35,7 @@ struct Stats {
+     uint64_t mismatchRows;   // rows of those frames that differ (CPU reads only: nothing is rendered or copied by the CPU)
+     uint32_t lastMs;    // the GPU copy's time for the last frame
+     uint64_t totalMs;   // and for all frames (the mean is totalMs / (frames + failures))
++    uint64_t quadFrames, scalarFrames, blitFrames; // BGRA paths used by successful frames
+ };
+ 
+ class Client {
+@@ -99,6 +100,14 @@ public:
+             stats_->totalMs += stats_->lastMs;
+         }
+         stats_->lastResult = (int)r;
++        if (r == gpupresent::kOk) {
++            switch (presenter_->lastPath()) {
++            case gpupresent::Path::kQuad: ++stats_->quadFrames; break;
++            case gpupresent::Path::kScalar: ++stats_->scalarFrames; break;
++            case gpupresent::Path::kBlit: ++stats_->blitFrames; break;
++            default: break;
++            }
++        }
+         if (r == gpupresent::kOk && swap.format == NGP_BGRX8888 && stats_->verified < 4) verify(swap);
+         note(0x6731);   // the GPU copy returned
+         const uint64_t copiedUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+diff --git a/GpuScanoutPresenter.h b/GpuScanoutPresenter.h
+index 0b30ae5..8989209 100644
+--- a/GpuScanoutPresenter.h
++++ b/GpuScanoutPresenter.h
+@@ -42,6 +42,7 @@ struct Frame {
+ };
+ 
+ enum Result { kOk = 0, kBadFrame, kBadScanout, kNoResource, kGpuFailed };
++enum class Path { kNone, kQuad, kScalar, kBlit, kConvert };
+ 
+ class Presenter {
+ public:
+@@ -51,10 +52,11 @@ public:
+         target_ = [device newBufferWithBytesNoCopy:scanout.base length:scanout.bytes options:MTLResourceStorageModeShared deallocator:nil];
+     }
+     bool ready() const { return target_ != nil; }
++    Path lastPath() const { return lastPath_; }
+     // One frame: encodes the GPU copy, commits, waits for the GPU. Rows are copied as whole rows of width*4 bytes.
+     Result present(const Frame &frame) {
+         if (!ready()) return kBadScanout;
+-        if (frame.format == NGP_RGBA16F_LINEAR || frame.format == NGP_RGBA16F_ENCODED) return convert(frame);
++        if (frame.format == NGP_RGBA16F_LINEAR || frame.format == NGP_RGBA16F_ENCODED) { lastPath_ = Path::kConvert; return convert(frame); }
+         if (frame.format != NGP_BGRX8888) return kBadFrame;
+         const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;
+         if (!frame.base || ((uintptr_t)frame.base & (page - 1)) || !frame.bytes || (frame.bytes & (page - 1)) ||
+@@ -78,6 +80,7 @@ public:
+                 [encoder setBuffer:source offset:0 atIndex:0];
+                 [encoder setBuffer:target_ offset:0 atIndex:1];
+                 [encoder setBytes:params length:sizeof params atIndex:3];
++                lastPath_ = useQuad ? Path::kQuad : Path::kScalar;
+                 const uint32_t columns = useQuad ? (frame.width / 4) : frame.width;
+                 [encoder dispatchThreadgroups:MTLSizeMake((columns + 15) / 16, (rows + 7) / 8, 1)
+                           threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+@@ -87,6 +90,7 @@ public:
+                 return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
+             }
+         }
++        lastPath_ = Path::kBlit;
+         id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+         id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
+         if (!blit) return kNoResource;
+@@ -198,6 +202,7 @@ private:
+     id<MTLBuffer> target_;
+     id<MTLComputePipelineState> convert_ = nil, opaque_ = nil, opaque4_ = nil;
+     bool convertFailed_ = false, opaqueFailed_ = false, opaque4Failed_ = false;
++    Path lastPath_ = Path::kNone;
+     id<MTLBuffer> tables_[2] = {nil, nil};
+     Source sources_[kSources] = {};
+     uint64_t uses_ = 0;
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index ee72363..92acb1e 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -28,6 +28,7 @@
+ #include <sys/sysctl.h>
+ #include <libkern/OSCacheControl.h>
+ #include <objc/message.h>
++#include <objc/runtime.h>
+ #include "NativeAdrenoUserTest.h"
+ #include "NativeTurnipSwapTest.h"
+ #include "NativeGpuTrace.h"
+@@ -703,6 +704,150 @@ static id deviceForPort(unsigned port) {
+ }
+ }  // namespace publish
+ 
++#if !TARGET_OS_OSX
++// iPadOS display refresh diagnostics and an opt-in high-rate override. The code is inert unless
++// ios-maxfps=<Hz> is on the boot command line; the diagnostics themselves only read values.
++namespace iosrefresh {
++static unsigned gTargetHz;
++static long (*gOrigScreenMax)(id, SEL);
++static double (*gOrigScreenRate)(id, SEL);
++static long (*gOrigScreenMaxPrivate)(id, SEL);
++static long (*gOrigDisplayMax)(id, SEL);
++static double (*gOrigDisplayRate)(id, SEL);
++static IMP gOrigDisplayLinkSetFps;
++static IMP gOrigDisplayLinkSetRange;
++typedef struct { float minimum, maximum, preferred; } FrameRateRange;
++
++static unsigned bootUnsigned(const char *key, unsigned fallback) {
++    char args[1100] = {};
++    size_t size = sizeof args - 1;
++    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return fallback;
++    const char *at = publish::bootArgToken(args, key);
++    if (!at) return fallback;
++    char *end = nullptr;
++    const unsigned long value = strtoul(at + strlen(key), &end, 0);
++    return end != at + strlen(key) && value <= 1000u ? (unsigned)value : fallback;
++}
++static bool responds(id object, const char *name) {
++    return object && class_getInstanceMethod(object_getClass(object), sel_registerName(name)) != nullptr;
++}
++static long callLong(id object, const char *name) {
++    if (!responds(object, name)) return -1;
++    const SEL selector = sel_registerName(name);
++    const Method method = class_getInstanceMethod(object_getClass(object), selector);
++    char type[32] = {};
++    method_getReturnType(method, type, sizeof type);
++    if (type[0] == 'q' || type[0] == 'Q' || type[0] == 'l' || type[0] == 'L' || type[0] == 'i' || type[0] == 'I' || type[0] == 'B')
++        return ((long (*)(id, SEL))objc_msgSend)(object, selector);
++    return -1;
++}
++static double callDouble(id object, const char *name) {
++    if (!responds(object, name)) return -1.0;
++    const SEL selector = sel_registerName(name);
++    const Method method = class_getInstanceMethod(object_getClass(object), selector);
++    char type[32] = {};
++    method_getReturnType(method, type, sizeof type);
++    if (type[0] == 'd') return ((double (*)(id, SEL))objc_msgSend)(object, selector);
++    if (type[0] == 'f') return (double)((float (*)(id, SEL))objc_msgSend)(object, selector);
++    return -1.0;
++}
++static id callObject(id object, const char *name) {
++    return responds(object, name) ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(name)) : nil;
++}
++static id callClassObject(Class cls, const char *name) {
++    const SEL selector = sel_registerName(name);
++    const Method method = cls ? class_getClassMethod(cls, selector) : nullptr;
++    return method ? ((id (*)(id, SEL))objc_msgSend)((id)cls, selector) : nil;
++}
++static NSString *gestalt(CFTypeRef (*answer)(CFStringRef), const char *name) {
++    if (!answer) return @"(no MobileGestalt)";
++    CFStringRef key = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8);
++    CFTypeRef value = key ? answer(key) : nullptr;
++    NSString *text = value ? [[(__bridge id)value description] copy] : @"(none)";
++    if (value) CFRelease(value);
++    if (key) CFRelease(key);
++    return text;
++}
++static void logState(const char *when) {
++    char target[64] = {};
++    strlcpy(target, getprogname() ?: "?", sizeof target);
++    if (strcmp(target, "SpringBoard") && strcmp(target, "backboardd") && strcmp(target, "Preferences") &&
++        strcmp(target, "MobileSafari")) return;
++    Class screenClass = objc_getClass("UIScreen");
++    id screen = callClassObject(screenClass, "mainScreen");
++    Class displayClass = objc_getClass("CADisplay");
++    id display = callClassObject(displayClass, "mainDisplay");
++    id mode = callObject(display, "currentMode");
++    const long screenMax = screen ? (gOrigScreenMax ? gOrigScreenMax(screen, sel_registerName("maximumFramesPerSecond"))
++                                          : callLong(screen, "maximumFramesPerSecond")) : -1;
++    const double screenRate = screen ? (gOrigScreenRate ? gOrigScreenRate(screen, sel_registerName("_refreshRate"))
++                                              : callDouble(screen, "_refreshRate")) : -1.0;
++    const long screenMaxPrivate = screen ? (gOrigScreenMaxPrivate ? gOrigScreenMaxPrivate(screen, sel_registerName("_maximumFramesPerSecond"))
++                                                        : callLong(screen, "_maximumFramesPerSecond")) : -1;
++    const long displayMax = display ? (gOrigDisplayMax ? gOrigDisplayMax(display, sel_registerName("maximumFramesPerSecond"))
++                                            : callLong(display, "maximumFramesPerSecond")) : -1;
++    const double displayRate = display ? (gOrigDisplayRate ? gOrigDisplayRate(display, sel_registerName("refreshRate"))
++                                                : callDouble(display, "refreshRate")) : -1.0;
++    void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW | RTLD_LOCAL);
++    auto answer = mg ? reinterpret_cast<CFTypeRef (*)(CFStringRef)>(dlsym(mg, "MGCopyAnswer")) : nullptr;
++    NSString *summary = [NSString stringWithFormat:
++        @"%s proc=%s force=%u screen[%ld,%.3f,%ld] cad[%ld,%.3f] mode[%.3f] mg[PT=%@ MN=%@ DC=%@ TT=%@ PM=%@ 120=%@ DR=%@ cls=%@ max=%@ rate=%@]",
++        when, target, gTargetHz, screenMax, screenRate, screenMaxPrivate, displayMax, displayRate,
++        callDouble(mode, "refreshRate"), gestalt(answer, "ProductType"), gestalt(answer, "ModelNumber"),
++        gestalt(answer, "DeviceClass"), gestalt(answer, "TargetType"), gestalt(answer, "DeviceSupportsProMotion"),
++        gestalt(answer, "DeviceSupports120HzRefreshRate"), gestalt(answer, "DeviceSupportsDynamicRefreshRate"),
++        gestalt(answer, "main-screen-class"), gestalt(answer, "MaxRefreshRate"), gestalt(answer, "main-screen-refresh-rate")];
++    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal iosrefresh %{public}s", summary.UTF8String ?: "?");
++}
++static long screenMaxReplacement(id, SEL) { return (long)gTargetHz; }
++static double screenRateReplacement(id, SEL) { return (double)gTargetHz; }
++static long displayMaxReplacement(id, SEL) { return (long)gTargetHz; }
++static double displayRateReplacement(id, SEL) { return (double)gTargetHz; }
++static void displayLinkFps(id self, SEL selector, NSInteger fps) {
++    if (gTargetHz > 60u && (fps == 0 || (fps >= 59 && fps <= 61))) fps = (NSInteger)gTargetHz;
++    ((void (*)(id, SEL, NSInteger))gOrigDisplayLinkSetFps)(self, selector, fps);
++}
++static void displayLinkRange(id self, SEL selector, FrameRateRange range) {
++    if (gTargetHz > 60u && range.maximum >= 59.0f && range.maximum <= 60.5f &&
++        (range.preferred == 0.0f || range.preferred >= 59.0f)) {
++        range.maximum = (float)gTargetHz;
++        range.preferred = (float)gTargetHz;
++        if (range.minimum > range.maximum) range.minimum = range.maximum;
++    }
++    ((void (*)(id, SEL, FrameRateRange))gOrigDisplayLinkSetRange)(self, selector, range);
++}
++static void replaceInstance(Class cls, const char *name, IMP replacement, void **original) {
++    const SEL selector = sel_registerName(name);
++    const Method method = cls ? class_getInstanceMethod(cls, selector) : nullptr;
++    if (!method) return;
++    if (original) *original = (void *)method_getImplementation(method);
++    method_setImplementation(method, replacement);
++}
++static void install() {
++    const unsigned requested = bootUnsigned("ios-maxfps=", 0u);
++    gTargetHz = requested >= 60u && requested <= 240u ? requested : 0u;
++    logState("load");
++    if (!gTargetHz) return;
++    Class screen = objc_getClass("UIScreen");
++    replaceInstance(screen, "maximumFramesPerSecond", (IMP)screenMaxReplacement, (void **)&gOrigScreenMax);
++    replaceInstance(screen, "_refreshRate", (IMP)screenRateReplacement, (void **)&gOrigScreenRate);
++    replaceInstance(screen, "_maximumFramesPerSecond", (IMP)screenMaxReplacement, (void **)&gOrigScreenMaxPrivate);
++    Class display = objc_getClass("CADisplay");
++    replaceInstance(display, "maximumFramesPerSecond", (IMP)displayMaxReplacement, (void **)&gOrigDisplayMax);
++    replaceInstance(display, "refreshRate", (IMP)displayRateReplacement, (void **)&gOrigDisplayRate);
++    Class link = objc_getClass("CADisplayLink");
++    if (link) {
++        const Method fps = class_getInstanceMethod(link, sel_registerName("setPreferredFramesPerSecond:"));
++        if (fps) { gOrigDisplayLinkSetFps = method_getImplementation(fps); method_setImplementation(fps, (IMP)displayLinkFps); }
++        const Method range = class_getInstanceMethod(link, sel_registerName("setPreferredFrameRateRange:"));
++        if (range) { gOrigDisplayLinkSetRange = method_getImplementation(range); method_setImplementation(range, (IMP)displayLinkRange); }
++    }
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ logState("2s"); });
++}
++__attribute__((constructor)) static void start() { install(); }
++}  // namespace iosrefresh
++#endif
++
+ @implementation NativeAdrenoMetalDevice
+ - (id)initWithAcceleratorPort:(unsigned)port {
+ #if TARGET_OS_OSX
+diff --git a/NativeMetalBridgePhase.h b/NativeMetalBridgePhase.h
+index 94b860a..dddd2ba 100644
+--- a/NativeMetalBridgePhase.h
++++ b/NativeMetalBridgePhase.h
+@@ -129,9 +129,10 @@ static void serveScanout(Gpu &gpu, id device) {
+                     reportedFrames = st.frames ? st.frames : reportedFrames;
+                     reportedFailures = st.failures ? st.failures : reportedFailures;
+                     const uint64_t served = st.frames + st.failures;
+-                    snprintf(line, sizeof line, "PF %llu/%llu r%d v%llu/%llu t%u a%llu", (unsigned long long)st.frames, (unsigned long long)st.failures,
++                    snprintf(line, sizeof line, "PF %llu/%llu r%d v%llu/%llu t%u a%llu q%llu/%llu/%llu", (unsigned long long)st.frames, (unsigned long long)st.failures,
+                              st.lastResult, (unsigned long long)st.verified, (unsigned long long)st.mismatchRows, st.lastMs,
+-                             (unsigned long long)(served ? st.totalMs / served : 0));
++                             (unsigned long long)(served ? st.totalMs / served : 0), (unsigned long long)st.quadFrames,
++                             (unsigned long long)st.scalarFrames, (unsigned long long)st.blitFrames);
+                     streamText7(gpu, line);
+                 }
+             }
