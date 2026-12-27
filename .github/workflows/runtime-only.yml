@@ -125,6 +125,7 @@ jobs:
           git -C UniXNU/.cache/vulkan-headers checkout FETCH_HEAD
           mkdir -p UniXNU/.cache/mesa-work/include
           cp -R UniXNU/.cache/vulkan-headers/include/vulkan UniXNU/.cache/mesa-work/include/
+          cp -R UniXNU/.cache/vulkan-headers/include/vk_video UniXNU/.cache/mesa-work/include/
 
       - name: Fetch pinned metal2vulkan translator
         run: |
